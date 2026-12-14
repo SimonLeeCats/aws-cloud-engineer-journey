@@ -358,4 +358,4 @@ So the data was ready way before the app could actually get to it.
 
 ## Walkthrough recording
 
-_Link TBD._
+https://www.loom.com/share/d0481b4c545a45988a8e7d2ba002c989
