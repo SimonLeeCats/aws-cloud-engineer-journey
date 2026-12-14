@@ -1,5 +1,8 @@
-Redeploying 
+# Week 10 — Notes
 
+## Redeploying
+
+```bash
 aws ecr create-repository --repository-name property-api --region us-east-2
 
 cd ~/Documents/aws-cloud-engineer-journey/PropertyLite
@@ -15,3 +18,4 @@ docker push $REPO:latest
 
 cd ~/Documents/aws-cloud-engineer-journey/weeks/week-09
 terraform apply
+```
