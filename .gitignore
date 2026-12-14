@@ -2,6 +2,10 @@
 .env
 .env*
 .terraform/
-*.tfstate*
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
 .venv/
 __pycache__/
+
