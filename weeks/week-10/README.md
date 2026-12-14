@@ -1,36 +1,46 @@
-**Why OIDC is safer than storing AWS access keys as GitHub secrets.**
+# Week 10 — CI/CD with GitHub Actions and OIDC
 
-An access key in GitHub Secrets is a permanent credential stored outside AWS. Four problems with that:
+## Why OIDC is safer than storing access keys in GitHub
 
-- **It never expires.** If it leaks, it works until a human notices and
-  deletes it. OIDC credentials come from STS and die in about an hour.
-- **It lives somewhere I don't control.** GitHub stores and protects it.
-  With OIDC, GitHub stores nothing — there is no secret to leak.
-- **Nobody rotates keys.** OIDC credentials rotate on every run with no
-  effort.
-- **A key works from anywhere.** It authenticates a principal, not a
-  context. An OIDC trust policy conditions on the `sub` claim, so only
-  workflows in one named repository can assume the role.
+If you put an access key in GitHub Secrets, that's a permanent credential
+stored outside of AWS, and there's a few problems with that.
 
-The exchange: GitHub signs a JWT describing the run (repo, branch, workflow). The workflow sends it to `sts:AssumeRoleWithWebIdentity`. AWS verifies the signature against GitHub's public keys and checks the `aud`
-and `sub` claims against the role's trust policy. On a match, STS returns temporary credentials.
+First, it never expires. If it leaks, it keeps working until someone
+notices and deletes it, while OIDC credentials come from STS and die after
+about an hour. It's also stored somewhere I don't control, since GitHub is
+the one storing and protecting it. With OIDC, GitHub doesn't store
+anything, so there's no secret to leak in the first place.
 
-GitHub and AWS share no secret — just a public key and a policy condition.
+Also, nobody actually rotates keys, but OIDC credentials rotate on every
+run without me doing anything. And a key works from anywhere, because it
+authenticates a principal and not a context. An OIDC trust policy checks
+the `sub` claim, so only workflows from one specific repo can assume the
+role.
 
+So how does the exchange work? GitHub signs a JWT that describes the run
+(repo, branch, workflow), and the workflow sends it to
+`sts:AssumeRoleWithWebIdentity`. AWS checks the signature against GitHub's
+public keys and compares the `aud` and `sub` claims to the role's trust
+policy, and if they match, STS gives back temporary credentials.
+
+This means GitHub and AWS don't share any secret, just a public key and a
+policy condition.
 
 ## Pipeline steps
 
-Triggered by a push to `main`:
+The [workflow](../../.github/workflows/deploy.yml) runs on every push to
+`main`:
 
-1. **Checkout** — clone the repo onto a fresh Ubuntu runner
-2. **Assume role** — request an OIDC token from GitHub, exchange it with
+1. Checkout, which clones the repo onto a fresh Ubuntu runner
+2. Assume role, which gets an OIDC token from GitHub and trades it with
    STS for temporary AWS credentials
-3. **ECR login** — `aws ecr get-login-password` piped into `docker login`
-4. **Build and push** — build the image from `PropertyLite/`, tag it with
-   the ECR URI, push to the `property-api` repository
-5. **Redeploy** — `aws ecs update-service --force-new-deployment`, which
-   starts replacement tasks that re-pull `:latest`
+3. ECR login, using `aws ecr get-login-password` piped into `docker login`
+4. Build and push, which builds the image from `PropertyLite/`, tags it
+   with the ECR URI, and pushes it to the `property-api` repo
+5. Redeploy, using `aws ecs update-service --force-new-deployment`, which
+   starts new tasks that pull `:latest` again
 
-Step 5 is required because pushing a new image to an existing tag changes
-nothing about the service's configuration — ECS has no reason to act, and
-running tasks keep serving the image they pulled at startup.
+Step 5 is needed because pushing a new image to the same tag doesn't
+change anything about the service's config. So ECS has no reason to do
+anything, and the running tasks just keep using the image they pulled
+when they started.

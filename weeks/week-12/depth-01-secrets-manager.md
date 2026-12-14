@@ -2,30 +2,33 @@
 
 ## The problem
 
-PropertyLite needs the RDS master password to connect. The obvious ways
-to supply it all leak it somewhere:
+PropertyLite needs the RDS master password to connect to the database.
+However, all the obvious ways to give it the password end up leaking it
+somewhere:
 
-- **Baked into the image** — anyone who can pull the image can read it,
-  and `docker history` shows it even if a later layer deletes the file
-- **A plain `environment` entry in the task definition** — visible to
-  anyone with `ecs:DescribeTaskDefinition`, which is a read-only
-  permission most people have
-- **A Terraform variable** — ends up in `terraform.tfstate` in plaintext,
-  and state files get copied to S3, shared, and occasionally committed
+- Baking it into the image means anyone who can pull the image can read
+  it, and `docker history` still shows it even if a later layer deletes
+  the file
+- Putting it as a plain `environment` entry in the task definition means
+  anyone with `ecs:DescribeTaskDefinition` can see it, and that's a
+  read-only permission most people have
+- Passing it as a Terraform variable puts it in `terraform.tfstate` in
+  plaintext, and state files get copied to S3, shared around, and
+  sometimes committed
 
 ## What I did
 
-`aws_db_instance` is configured with:
+I set this on `aws_db_instance`:
 
 ```hcl
 manage_master_user_password = true
 ```
 
-RDS generates the password itself, writes it to a Secrets Manager secret,
-and returns only the secret's ARN. Terraform never receives the value, so
-it never enters state.
+This makes RDS generate the password itself, write it to a Secrets
+Manager secret, and only give back the secret's ARN. So Terraform never
+actually gets the password, which means it never ends up in state.
 
-The ECS task definition references the secret rather than the value:
+Then the ECS task definition points to the secret instead of the value:
 
 ```hcl
 environment = [
@@ -42,12 +45,12 @@ secrets = [
 ]
 ```
 
-ECS fetches the secret when the task starts and injects it as an ordinary
-environment variable before the process launches. The application reads it
-with `os.environ["DB_PASSWORD"]` and has no idea Secrets Manager exists —
-no SDK call, no AWS library, no awareness of where the value came from.
+When the task starts, ECS grabs the secret and puts it in as a normal
+environment variable before the app launches. The app just reads it with
+`os.environ["DB_PASSWORD"]` and doesn't even know Secrets Manager exists,
+so there's no SDK call or AWS library or anything.
 
-## The `:password::` suffix
+## The `:password::` part
 
 RDS stores the managed credential as JSON:
 
@@ -55,14 +58,14 @@ RDS stores the managed credential as JSON:
 {"username": "admin", "password": "..."}
 ```
 
-Without the suffix, `DB_PASSWORD` would receive that entire JSON blob and
-the connection would fail with an authentication error. The suffix tells
-ECS to extract a single key. The two trailing colons are the version-stage
-and version-id fields, left empty to mean "current."
+Without that suffix, `DB_PASSWORD` would get the whole JSON blob and the
+connection would fail with an authentication error. The suffix tells ECS
+to pull out just the one key. The two colons at the end are the version
+stage and version ID, and leaving them empty means "current".
 
 ## IAM scoping
 
-The execution role gets one action on one resource:
+The execution role only gets one action on one resource:
 
 ```hcl
 resource "aws_iam_role_policy" "ecs_secrets" {
@@ -76,18 +79,18 @@ resource "aws_iam_role_policy" "ecs_secrets" {
 }
 ```
 
-Not `secretsmanager:*`, not a wildcard resource. If this role is ever
-compromised, it can read exactly one secret.
+So it's not `secretsmanager:*` and not a wildcard resource. If this role
+ever got compromised, it could only read this one secret.
 
-Note this is on the **execution** role, not a task role. The execution
-role is what the ECS agent uses before the container starts — pulling the
-image, writing logs, fetching secrets. The task role is what the
-application itself uses at runtime, and PropertyLite doesn't need one
-because it talks to MySQL with a password rather than calling AWS APIs.
+Also, this goes on the execution role and not a task role. The execution
+role is what the ECS agent uses before the container starts, like pulling
+the image, writing logs, and fetching secrets. The task role is what the
+app itself uses while it's running, and PropertyLite doesn't need one
+since it connects to MySQL with a password instead of calling AWS APIs.
 
-## Verification
+## Checking it worked
 
-`describe-task-definition` returns an ARN where the password would be:
+`describe-task-definition` shows an ARN where the password would be:
 
 ```json
 "secrets": [
@@ -98,34 +101,33 @@ because it talks to MySQL with a password rather than calling AWS APIs.
 ]
 ```
 
-Non-sensitive config sits alongside it as plain values, which is correct —
-`DB_HOST`, `DB_USER` and `DB_NAME` aren't secrets and don't need the
-indirection.
+The non-sensitive config like `DB_HOST`, `DB_USER` and `DB_NAME` sits next
+to it as plain values, which is fine since those aren't secrets.
 
-A grep for the password value in `terraform.tfstate` finds nothing.
-
-And the application works: `curl http://<alb>/properties` returns rows
-from RDS, so the password that reached the container is the right one.
+I also grepped `terraform.tfstate` for the password and it wasn't there.
+And the app works, since `curl http://<alb>/properties` returns rows from
+RDS, so the password that got to the container is the right one.
 
 ## What I'd add for production
 
-**Rotation.** `manage_master_user_password` supports automatic rotation on
-a schedule, which I left off. Enabling it means the password changes
-without anyone touching the config, and a leaked credential has a bounded
-lifetime.
+Rotation. `manage_master_user_password` supports rotating the password
+automatically on a schedule, and I left it off. Turning it on means the
+password changes without anyone touching the config, so if it ever leaks
+it only works for a limited time.
 
-**A customer-managed KMS key.** The secret is encrypted with the default
-`aws/secretsmanager` key, which the whole account can decrypt given the
-right IAM. A dedicated key with its own key policy would narrow that.
+A customer-managed KMS key. Right now the secret is encrypted with the
+default `aws/secretsmanager` key, which anyone in the account with the
+right IAM can decrypt. A separate key with its own key policy would lock
+that down more.
 
-**Secrets for anything else sensitive.** Right now the database password
-is the only secret in the system. An API key or a third-party token would
-follow the same pattern.
+Secrets for anything else sensitive. Right now the database password is
+the only secret, but if I added an API key or a third-party token it would
+work the same way.
 
-## The thing worth noting
+## One thing worth pointing out
 
-Using Secrets Manager is not the same as keeping the secret out of
-plaintext. This would also have "used Secrets Manager":
+Using Secrets Manager doesn't automatically mean the secret stays out of
+plaintext. For example, this also "uses Secrets Manager":
 
 ```hcl
 resource "aws_secretsmanager_secret_version" "db" {
@@ -133,7 +135,7 @@ resource "aws_secretsmanager_secret_version" "db" {
 }
 ```
 
-and the password would sit in `terraform.tfstate` in the clear. The
-difference is who generates the value. Letting RDS generate it means no
-tool in the chain — Terraform, the task definition, the image, my laptop —
-ever handles the plaintext.
+But the password would still be sitting in `terraform.tfstate` in plain
+text. The difference is who makes the password. Since RDS generates it,
+nothing in the chain (Terraform, the task definition, the image, or my
+laptop) ever handles the actual password.
