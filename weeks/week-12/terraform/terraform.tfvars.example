@@ -1,0 +1,5 @@
+region      = "us-east-2"
+project     = "property-api"
+db_name     = "training_data"
+db_username = "admin"
+alert_email = "email@gmail.com"
